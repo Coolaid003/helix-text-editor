@@ -1,4 +1,7 @@
-use futures_util::{stream::FuturesUnordered, FutureExt};
+use futures_util::{
+    stream::{FuturesOrdered, FuturesUnordered},
+    FutureExt,
+};
 use helix_lsp::{
     block_on,
     lsp::{
@@ -89,9 +92,75 @@ fn lsp_location_to_location(
     })
 }
 
+fn call_hierarchy_item_to_location(
+    item: &lsp::CallHierarchyItem,
+    offset_encoding: OffsetEncoding,
+) -> Option<Location> {
+    call_hierarchy_uri_to_location(&item.uri, item.selection_range, offset_encoding)
+}
+
+fn call_hierarchy_uri_to_location(
+    uri: &lsp::Url,
+    range: lsp::Range,
+    offset_encoding: OffsetEncoding,
+) -> Option<Location> {
+    let uri = match Uri::try_from(uri) {
+        Ok(uri) => uri,
+        Err(err) => {
+            log::warn!("discarding call hierarchy item with invalid URI: {err}");
+            return None;
+        }
+    };
+    Some(Location {
+        uri,
+        range,
+        offset_encoding,
+    })
+}
+
 struct SymbolInformationItem {
     location: Location,
     symbol: lsp::SymbolInformation,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CallHierarchyDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Debug, Clone)]
+struct CallHierarchyEntry {
+    id: usize,
+    item: lsp::CallHierarchyItem,
+    location: Location,
+    preview_location: Location,
+    server_id: LanguageServerId,
+    depth: usize,
+    expanded: bool,
+    has_children: bool,
+}
+
+impl CallHierarchyEntry {
+    fn new(
+        id: usize,
+        item: lsp::CallHierarchyItem,
+        location: Location,
+        preview_location: Location,
+        server_id: LanguageServerId,
+        depth: usize,
+    ) -> Self {
+        Self {
+            id,
+            item,
+            location,
+            preview_location,
+            server_id,
+            depth,
+            expanded: false,
+            has_children: true,
+        }
+    }
 }
 
 struct DiagnosticStyles {
@@ -198,6 +267,269 @@ fn display_symbol_kind(kind: lsp::SymbolKind) -> &'static str {
             ""
         }
     }
+}
+
+fn call_hierarchy_direction_label(direction: CallHierarchyDirection) -> &'static str {
+    match direction {
+        CallHierarchyDirection::Incoming => "incoming",
+        CallHierarchyDirection::Outgoing => "outgoing",
+    }
+}
+
+fn call_hierarchy_preview_location(
+    uri: &lsp::Url,
+    ranges: &[lsp::Range],
+    offset_encoding: OffsetEncoding,
+    fallback: &Location,
+) -> Location {
+    ranges
+        .first()
+        .and_then(|range| call_hierarchy_uri_to_location(uri, *range, offset_encoding))
+        .unwrap_or_else(|| fallback.clone())
+}
+
+fn incoming_call_hierarchy_entry(
+    id: usize,
+    call: lsp::CallHierarchyIncomingCall,
+    offset_encoding: OffsetEncoding,
+    server_id: LanguageServerId,
+    depth: usize,
+) -> Option<CallHierarchyEntry> {
+    let item = call.from;
+    let location = call_hierarchy_item_to_location(&item, offset_encoding)?;
+    let preview_location =
+        call_hierarchy_preview_location(&item.uri, &call.from_ranges, offset_encoding, &location);
+    Some(CallHierarchyEntry::new(
+        id,
+        item,
+        location,
+        preview_location,
+        server_id,
+        depth,
+    ))
+}
+
+fn outgoing_call_hierarchy_entry(
+    id: usize,
+    call: lsp::CallHierarchyOutgoingCall,
+    caller_uri: &lsp::Url,
+    offset_encoding: OffsetEncoding,
+    server_id: LanguageServerId,
+    depth: usize,
+) -> Option<CallHierarchyEntry> {
+    let item = call.to;
+    let location = call_hierarchy_item_to_location(&item, offset_encoding)?;
+    let preview_location =
+        call_hierarchy_preview_location(caller_uri, &call.from_ranges, offset_encoding, &location);
+    Some(CallHierarchyEntry::new(
+        id,
+        item,
+        location,
+        preview_location,
+        server_id,
+        depth,
+    ))
+}
+
+fn call_hierarchy_picker(
+    direction: CallHierarchyDirection,
+    entries: Vec<CallHierarchyEntry>,
+) -> ui::TreePicker<CallHierarchyEntry, ()> {
+    let columns = [
+        ui::PickerColumn::new("", |row: &ui::TreeItem<CallHierarchyEntry>, _| {
+            row.marker().into()
+        })
+        .without_filtering(),
+        ui::PickerColumn::new("kind", |row: &ui::TreeItem<CallHierarchyEntry>, _| {
+            display_symbol_kind(row.item().item.kind).into()
+        }),
+        ui::PickerColumn::new("name", |row: &ui::TreeItem<CallHierarchyEntry>, _| {
+            row.item().item.name.as_str().into()
+        }),
+        ui::PickerColumn::new("detail", |row: &ui::TreeItem<CallHierarchyEntry>, _| {
+            row.item().item.detail.as_deref().unwrap_or_default().into()
+        }),
+        ui::PickerColumn::new("path", |row: &ui::TreeItem<CallHierarchyEntry>, _| {
+            row.item().location.uri.to_string().into()
+        }),
+    ];
+
+    let cursor = entries
+        .iter()
+        .position(|entry| entry.expanded)
+        .unwrap_or_default() as u32;
+    let callback_entries = entries.clone();
+    let rows = entries
+        .into_iter()
+        .map(|entry| {
+            let depth = entry.depth;
+            let expanded = entry.expanded;
+            let has_children = entry.has_children;
+            ui::TreeItem::new(entry, depth, expanded, has_children)
+        })
+        .collect::<Vec<_>>();
+
+    ui::tree_picker(columns, 2, rows, (), move |cx, entry, action| {
+        if !matches!(action, Action::Replace) {
+            jump_to_location(cx.editor, &entry.location, action);
+            return;
+        }
+
+        let mut entries = callback_entries.clone();
+        let Some(index) = entries.iter().position(|item| item.id == entry.id) else {
+            return;
+        };
+
+        if !entry.has_children {
+            cx.editor.set_status(format!(
+                "No {} calls.",
+                call_hierarchy_direction_label(direction)
+            ));
+            return;
+        }
+
+        if entry.expanded {
+            entries[index].expanded = false;
+            let depth = entry.depth;
+            let mut end = index + 1;
+            while entries.get(end).is_some_and(|item| item.depth > depth) {
+                end += 1;
+            }
+            entries.drain(index + 1..end);
+            cx.jobs.callback(async move {
+                let call = move |_editor: &mut Editor, compositor: &mut Compositor| {
+                    let picker =
+                        call_hierarchy_picker(direction, entries).with_initial_cursor(index as u32);
+                    compositor.replace_or_push(ui::picker::ID, overlaid(picker));
+                };
+                Ok(Callback::EditorCompositor(Box::new(call)))
+            });
+            return;
+        }
+
+        let Some(client) = cx
+            .editor
+            .language_servers
+            .get_by_id(entry.server_id)
+            .cloned()
+        else {
+            cx.editor
+                .set_error("Language server is no longer available");
+            return;
+        };
+
+        let item = entry.item.clone();
+        let parent_uri = item.uri.clone();
+        let direction = direction;
+        let server_id = entry.server_id;
+        let parent_id = entry.id;
+        let parent_depth = entry.depth;
+        let next_id = entries.iter().map(|entry| entry.id).max().unwrap_or(0) + 1;
+
+        match direction {
+            CallHierarchyDirection::Incoming => {
+                let Some(request) = client.call_hierarchy_incoming(item) else {
+                    cx.editor
+                        .set_error("Language server does not support call hierarchy");
+                    return;
+                };
+                cx.jobs.callback(async move {
+                    let response = request.await?;
+                    let calls = response.unwrap_or_default();
+                    let offset_encoding = client.offset_encoding();
+                    let children = calls
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(offset, call)| {
+                            incoming_call_hierarchy_entry(
+                                next_id + offset,
+                                call,
+                                offset_encoding,
+                                server_id,
+                                parent_depth + 1,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+
+                    let call = move |editor: &mut Editor, compositor: &mut Compositor| {
+                        let Some(index) = entries.iter().position(|entry| entry.id == parent_id)
+                        else {
+                            return;
+                        };
+                        if children.is_empty() {
+                            editor.set_status(format!(
+                                "No {} calls.",
+                                call_hierarchy_direction_label(direction)
+                            ));
+                            entries[index].has_children = false;
+                        } else {
+                            entries[index].expanded = true;
+                            entries.splice(index + 1..index + 1, children);
+                        }
+
+                        let picker = call_hierarchy_picker(direction, entries)
+                            .with_initial_cursor(index as u32);
+                        compositor.replace_or_push(ui::picker::ID, overlaid(picker));
+                    };
+
+                    Ok(Callback::EditorCompositor(Box::new(call)))
+                });
+            }
+            CallHierarchyDirection::Outgoing => {
+                let Some(request) = client.call_hierarchy_outgoing(item) else {
+                    cx.editor
+                        .set_error("Language server does not support call hierarchy");
+                    return;
+                };
+                cx.jobs.callback(async move {
+                    let response = request.await?;
+                    let calls = response.unwrap_or_default();
+                    let offset_encoding = client.offset_encoding();
+                    let children = calls
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(offset, call)| {
+                            outgoing_call_hierarchy_entry(
+                                next_id + offset,
+                                call,
+                                &parent_uri,
+                                offset_encoding,
+                                server_id,
+                                parent_depth + 1,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+
+                    let call = move |editor: &mut Editor, compositor: &mut Compositor| {
+                        let Some(index) = entries.iter().position(|entry| entry.id == parent_id)
+                        else {
+                            return;
+                        };
+                        if children.is_empty() {
+                            editor.set_status(format!(
+                                "No {} calls.",
+                                call_hierarchy_direction_label(direction)
+                            ));
+                            entries[index].has_children = false;
+                        } else {
+                            entries[index].expanded = true;
+                            entries.splice(index + 1..index + 1, children);
+                        }
+
+                        let picker = call_hierarchy_picker(direction, entries)
+                            .with_initial_cursor(index as u32);
+                        compositor.replace_or_push(ui::picker::ID, overlaid(picker));
+                    };
+
+                    Ok(Callback::EditorCompositor(Box::new(call)))
+                });
+            }
+        }
+    })
+    .with_preview(|_editor, row| location_to_file_location(&row.item().preview_location))
+    .truncate_start(false)
+    .close_on_accept(false)
+    .with_initial_cursor(cursor)
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -1082,6 +1414,117 @@ pub fn goto_reference(cx: &mut Context) {
                 goto_impl(editor, compositor, locations);
             }
         };
+        Ok(Callback::EditorCompositor(Box::new(call)))
+    });
+}
+
+pub fn call_hierarchy_incoming(cx: &mut Context) {
+    call_hierarchy(cx, CallHierarchyDirection::Incoming);
+}
+
+pub fn call_hierarchy_outgoing(cx: &mut Context) {
+    call_hierarchy(cx, CallHierarchyDirection::Outgoing);
+}
+
+fn call_hierarchy(cx: &mut Context, direction: CallHierarchyDirection) {
+    let (view, doc) = current_ref!(cx.editor);
+
+    let mut seen_language_servers = HashSet::new();
+    let mut futures: FuturesOrdered<_> = doc
+        .language_servers_with_feature(LanguageServerFeature::CallHierarchy)
+        .filter(|ls| seen_language_servers.insert(ls.id()))
+        .map(|language_server| {
+            let server_id = language_server.id();
+            let client = cx.editor.language_servers.get_by_id(server_id).cloned();
+            let offset_encoding = language_server.offset_encoding();
+            let pos = doc.position(view.id, offset_encoding);
+            let request = language_server
+                .prepare_call_hierarchy(doc.identifier(), pos)
+                .unwrap();
+            async move {
+                let Some(client) = client else {
+                    return anyhow::Ok(Vec::new());
+                };
+                let items = request.await?.unwrap_or_default();
+                let mut entries = Vec::new();
+                for item in items {
+                    match direction {
+                        CallHierarchyDirection::Incoming => {
+                            let Some(request) = client.call_hierarchy_incoming(item) else {
+                                continue;
+                            };
+                            let calls = request.await?.unwrap_or_default();
+                            let offset_encoding = client.offset_encoding();
+                            for call in calls {
+                                if let Some(entry) = incoming_call_hierarchy_entry(
+                                    entries.len(),
+                                    call,
+                                    offset_encoding,
+                                    server_id,
+                                    0,
+                                ) {
+                                    entries.push(entry);
+                                }
+                            }
+                        }
+                        CallHierarchyDirection::Outgoing => {
+                            let parent_uri = item.uri.clone();
+                            let Some(request) = client.call_hierarchy_outgoing(item) else {
+                                continue;
+                            };
+                            let calls = request.await?.unwrap_or_default();
+                            let offset_encoding = client.offset_encoding();
+                            for call in calls {
+                                if let Some(entry) = outgoing_call_hierarchy_entry(
+                                    entries.len(),
+                                    call,
+                                    &parent_uri,
+                                    offset_encoding,
+                                    server_id,
+                                    0,
+                                ) {
+                                    entries.push(entry);
+                                }
+                            }
+                        }
+                    }
+                }
+                anyhow::Ok(entries)
+            }
+        })
+        .collect();
+
+    if futures.is_empty() {
+        cx.editor
+            .set_error("No configured language server supports call hierarchy");
+        return;
+    }
+
+    cx.jobs.callback(async move {
+        let mut entries = Vec::new();
+        while let Some(response) = futures.next().await {
+            match response {
+                Ok(mut items) => entries.append(&mut items),
+                Err(err) => log::error!("Error requesting call hierarchy: {err}"),
+            }
+        }
+        for (id, entry) in entries.iter_mut().enumerate() {
+            entry.id = id;
+        }
+
+        let call = move |editor: &mut Editor, compositor: &mut Compositor| {
+            if entries.is_empty() {
+                editor.set_status(format!(
+                    "No {} calls.",
+                    call_hierarchy_direction_label(direction)
+                ));
+                return;
+            }
+
+            let picker = call_hierarchy_picker(direction, entries);
+            compositor.push(Box::new(overlaid(picker)));
+        };
+
         Ok(Callback::EditorCompositor(Box::new(call)))
     });
 }
