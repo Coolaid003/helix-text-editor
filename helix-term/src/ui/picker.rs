@@ -233,6 +233,67 @@ impl<T, D> Column<T, D> {
     }
 }
 
+pub struct TreeItem<T> {
+    item: T,
+    depth: usize,
+    expanded: bool,
+    has_children: bool,
+}
+
+impl<T> TreeItem<T> {
+    pub fn new(item: T, depth: usize, expanded: bool, has_children: bool) -> Self {
+        Self {
+            item,
+            depth,
+            expanded,
+            has_children,
+        }
+    }
+
+    pub fn item(&self) -> &T {
+        &self.item
+    }
+
+    pub fn marker(&self) -> String {
+        tree_marker(self.depth, self.expanded, self.has_children)
+    }
+}
+
+pub type TreePicker<T, D> = Picker<TreeItem<T>, D>;
+
+pub fn tree_picker<T, D, C, O, F>(
+    columns: C,
+    primary_column: usize,
+    options: O,
+    editor_data: D,
+    callback_fn: F,
+) -> TreePicker<T, D>
+where
+    T: 'static + Send + Sync,
+    D: 'static + Send + Sync,
+    C: IntoIterator<Item = Column<TreeItem<T>, D>>,
+    O: IntoIterator<Item = TreeItem<T>>,
+    F: Fn(&mut Context, &T, Action) + 'static,
+{
+    Picker::new(
+        columns,
+        primary_column,
+        options,
+        editor_data,
+        move |cx, row, action| callback_fn(cx, &row.item, action),
+    )
+}
+
+fn tree_marker(depth: usize, expanded: bool, has_children: bool) -> String {
+    let mut prefix = "  ".repeat(depth);
+    if has_children {
+        prefix.push(if expanded { '▼' } else { '▶' });
+    } else {
+        prefix.push(' ');
+    }
+    prefix
+}
+
 /// Returns a new list of options to replace the contents of the picker
 /// when called with the current picker query,
 type DynQueryCallback<T, D> =
@@ -259,6 +320,7 @@ pub struct Picker<T: 'static + Send + Sync, D: 'static> {
 
     callback_fn: PickerCallback<T>,
     default_action: Action,
+    close_on_accept: bool,
 
     pub truncate_start: bool,
     /// Caches paths to documents
@@ -387,6 +449,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             show_preview: true,
             callback_fn: Box::new(callback_fn),
             default_action: Action::Replace,
+            close_on_accept: true,
             completion_height: 0,
             widths,
             preview_cache: HashMap::new(),
@@ -452,6 +515,11 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
 
     pub fn with_default_action(mut self, action: Action) -> Self {
         self.default_action = action;
+        self
+    }
+
+    pub fn close_on_accept(mut self, close_on_accept: bool) -> Self {
+        self.close_on_accept = close_on_accept;
         self
     }
 
@@ -1143,7 +1211,9 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
                             ctx.editor.set_error(err.to_string());
                         }
                     }
-                    return close_fn(self);
+                    if self.close_on_accept {
+                        return close_fn(self);
+                    }
                 }
             }
             ctrl!('s') => {
