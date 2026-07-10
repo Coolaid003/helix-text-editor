@@ -16,7 +16,7 @@ include = ["src/**/*", "README.md"]
 bitflags = "1.3"
 cassowary = "0.3"
 unicode-segmentation = "1.9"
-crossterm = { version = "0.23", optional = true }
+crossterm = { version = "0.28", optional = true }
 termwiz = "0.15"
 serde = { version = "1", "optional" = true, features = ["derive"]}
 helix-view = { version = "0.6", path = "../helix-view", features = ["term"] }
